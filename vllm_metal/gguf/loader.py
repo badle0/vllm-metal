@@ -20,6 +20,7 @@ from mlx_lm.utils import load_config, load_model
 from mlx_vlm.models.switch_layers import SwitchLinear as VLMSwitchLinear
 from mlx_vlm.utils import load_model as mlx_vlm_load_model
 
+import vllm_metal.envs as envs
 from vllm_metal.compat import ensure_mlx_lm_gemma3_config_only_sanitize
 from vllm_metal.gguf.adapter import (
     GGUFLoadError,
@@ -72,6 +73,11 @@ _SUPPORTED_QTYPES_NOTE = (
 )
 _CONFIG_ALLOW_PATTERNS = ("config.json", "generation_config.json")
 _SWITCH_LINEAR_TYPES = (SwitchLinear, VLMSwitchLinear)
+_GGUF_SCALE_DTYPE_MAP: dict[str, mx.Dtype] = {
+    "float16": mx.float16,
+    "bfloat16": mx.bfloat16,
+    "float32": mx.float32,
+}
 
 
 GGUFWrapper = GGUFLinear | GGUFEmbedding | GGUFSwitchLinear
@@ -348,6 +354,7 @@ class GGUFModelLoader:
         """
         projections = find_expert_projections(model)
         stacks: dict[str, GGUFExpertStack] = {}
+        scale_dtype = self._resolve_scale_dtype()
         for tensor in reader.tensors:
             name = tensor.name
             translated = adapter.translate(name)
@@ -384,7 +391,9 @@ class GGUFModelLoader:
             plain_cast_dtype = (
                 self._target_dtype if cast_predicate(translated) else None
             )
-            stacks[module_path] = GGUFExpertStack(location, plain_cast_dtype)
+            stacks[module_path] = GGUFExpertStack(
+                location, plain_cast_dtype, scale_dtype=scale_dtype
+            )
         return stacks
 
     @classmethod
@@ -469,6 +478,7 @@ class GGUFModelLoader:
         quant: dict[str, GGUFTensor] = {}
         plain: dict[str, mx.array] = {}
         biases: dict[str, mx.array] = {}
+        scale_dtype = self._resolve_scale_dtype()
         for tensor in tensors:
             name = tensor.name
             translated = adapter.translate(name)
@@ -503,7 +513,7 @@ class GGUFModelLoader:
                 tensor.tensor_type in _QUANT_GGUF_TYPES and param_name == _WEIGHT_PARAM
             ):
                 is_moe = isinstance(current, _SWITCH_LINEAR_TYPES)
-                qt = self._quant_tensor(tensor, is_moe=is_moe)
+                qt = self._quant_tensor(tensor, is_moe=is_moe, scale_dtype=scale_dtype)
                 self._validate_quant_shape(
                     module_path, current, qt, name, is_moe=is_moe
                 )
@@ -528,13 +538,35 @@ class GGUFModelLoader:
             plain[f"{module_path}{_BIAS_SUFFIX}"] = biases.pop(module_path)
         return _PartitionedTensors(quant=quant, plain=plain, biases=biases)
 
+    def _resolve_scale_dtype(self) -> mx.Dtype | None:
+        """Resolve scale/bias dtype override for affine GGUF weights."""
+        mode = envs.VLLM_METAL_GGUF_SCALE_DTYPE
+        if mode == "legacy":
+            return None
+        if mode == "target":
+            # 16-bit targets only: float32 keeps the legacy layout (no +1 bpw).
+            if self._target_dtype in (mx.float16, mx.bfloat16):
+                return self._target_dtype
+            return None
+        return _GGUF_SCALE_DTYPE_MAP[mode]
+
     @staticmethod
-    def _quant_tensor(tensor: Any, *, is_moe: bool) -> GGUFQuantTensor:
+    def _quant_tensor(
+        tensor: Any,
+        *,
+        is_moe: bool,
+        scale_dtype: mx.Dtype | None = None,
+    ) -> GGUFQuantTensor:
         """Build a quantized tensor from the reader's raw block bytes."""
         logical = GGUFModelLoader._logical_shape(tensor)
         if is_moe:
             logical = GGUFModelLoader._stack_experts(logical)
-        return decode_quant_tensor(tensor.data.reshape(-1), logical, tensor.tensor_type)
+        return decode_quant_tensor(
+            tensor.data.reshape(-1),
+            logical,
+            tensor.tensor_type,
+            scale_dtype=scale_dtype,
+        )
 
     @staticmethod
     def _stack_experts(shape: tuple[int, ...]) -> tuple[int, ...]:

@@ -59,11 +59,16 @@ class GGUFExpertStack(OffloadedExpertStack):
     """
 
     def __init__(
-        self, location: GGUFMoEInfo, plain_cast_dtype: mx.Dtype | None
+        self,
+        location: GGUFMoEInfo,
+        plain_cast_dtype: mx.Dtype | None,
+        *,
+        scale_dtype: mx.Dtype | None = None,
     ) -> None:
         self.num_experts = location.shape[0]
         self._location = location
         self._plain_cast_dtype = plain_cast_dtype
+        self._scale_dtype = scale_dtype
         self._read_bytes = location.nbytes // self.num_experts
         # Decoding expert 0 checks the stack's blocks. Affine qtypes are
         # repacked when decoded, so a decoded expert exceeds its file bytes.
@@ -83,7 +88,9 @@ class GGUFExpertStack(OffloadedExpertStack):
         if qtype not in PLAIN_NUMPY_DTYPES:
             # Lazy: a miss's repack runs in the forward that uses it, not as
             # its own GPU round trip.
-            part = decode_quant_tensor(data, shape, qtype, evaluate=False)
+            part = decode_quant_tensor(
+                data, shape, qtype, evaluate=False, scale_dtype=self._scale_dtype
+            )
         else:
             weight = decode_plain_tensor(data, shape, qtype)
             if self._plain_cast_dtype is not None:

@@ -27,6 +27,7 @@ MLX_DEVICES = ("gpu", "cpu")
 MULTIMODAL_MODES = ("auto", "multimodal-native", "text-only")
 MM_PREFIX_PATHS = ("kernel", "recompute")
 TQ_PREFILL_MODES = ("auto", "0", "1")
+GGUF_SCALE_DTYPES = ("legacy", "target", "float16", "bfloat16", "float32")
 
 
 def _choice(
@@ -132,6 +133,7 @@ if TYPE_CHECKING:
     VLLM_METAL_VISIBLE_DEVICES: str | None = None
     VLLM_METAL_RING_BASE_PORT: int = 32323
     VLLM_METAL_KV_COMMIT_PROBE: bool = True
+    VLLM_METAL_GGUF_SCALE_DTYPE: str = "legacy"
 
 environment_variables: dict[str, Callable[[], Any]] = {
     # Opt-in PyTorch MPS backend; model capabilities are checked by the worker.
@@ -256,6 +258,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # sample, the pool is sized down to what is free. Set to "0" to skip the
     # touch (no sample, no sizing change).
     "VLLM_METAL_KV_COMMIT_PROBE": _bool("VLLM_METAL_KV_COMMIT_PROBE", True),
+    # Scale/bias dtype for MLX-native affine GGUF tensors. "legacy" (default)
+    # keeps fp32 for K-quants/IQ4_XS/IQ3_S and fp16 otherwise; "target" uses
+    # the 16-bit compute dtype (float32 targets keep legacy); "float16",
+    # "bfloat16" and "float32" force one dtype.
+    "VLLM_METAL_GGUF_SCALE_DTYPE": _choice(
+        "VLLM_METAL_GGUF_SCALE_DTYPE", "legacy", GGUF_SCALE_DTYPES
+    ),
 }
 
 

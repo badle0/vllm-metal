@@ -57,6 +57,7 @@ _FP32_SCALE_TYPES = frozenset(
         GGMLQuantizationType.IQ3_S,
     }
 )
+_SCALE_DTYPES = (mx.float16, mx.bfloat16, mx.float32)
 
 # 8-bit code for each IQ4 nibble: its int8 codebook value plus 128.
 _IQ4_CODES = mx.array(np.array(IQ4_NL.kvalues, dtype=np.int16) + 128, dtype=mx.uint8)
@@ -102,6 +103,7 @@ class GGUFMLXQuantizedTensor:
     scales: mx.array
     biases: mx.array
     qweight_type: GGMLQuantizationType
+    scale_dtype: mx.Dtype | None = None
 
     def __post_init__(self) -> None:
         # Coerce ints to the enum (rejecting unsupported qtypes), then validate
@@ -134,7 +136,16 @@ class GGUFMLXQuantizedTensor:
                 f"{self.qweight_type.name} qweight must be uint32, "
                 f"got {self.qweight.dtype}"
             )
-        if self.qweight_type in _FP32_SCALE_TYPES:
+        if self.scale_dtype is not None:
+            if self.scale_dtype not in _SCALE_DTYPES:
+                allowed = ", ".join(str(d) for d in _SCALE_DTYPES)
+                raise ValueError(
+                    f"{self.qweight_type.name} scale_dtype must be one of "
+                    f"{allowed}, got {self.scale_dtype}"
+                )
+            expected = self.scale_dtype
+            expected_name = str(expected).rsplit(".", 1)[-1]
+        elif self.qweight_type in _FP32_SCALE_TYPES:
             expected, expected_name = mx.float32, "float32"
         else:
             expected, expected_name = mx.float16, "float16"
@@ -184,6 +195,7 @@ class GGUFMLXQuantizedTensor:
         qweight_type: GGMLQuantizationType,
         *,
         evaluate: bool = True,
+        scale_dtype: mx.Dtype | None = None,
     ) -> GGUFMLXQuantizedTensor:
         """Repack a tensor's raw GGUF block bytes into the affine triple.
 
@@ -234,11 +246,21 @@ class GGUFMLXQuantizedTensor:
         }[qweight_type]
         bits = _BITS[qweight_type]
         num_groups = in_features // _GROUP_SIZE
-        scale_dtype = mx.float32 if qweight_type in _FP32_SCALE_TYPES else mx.float16
+        if scale_dtype is not None and scale_dtype not in _SCALE_DTYPES:
+            allowed = ", ".join(str(d) for d in _SCALE_DTYPES)
+            raise ValueError(
+                f"{qweight_type.name} scale_dtype must be one of "
+                f"{allowed}, got {scale_dtype}"
+            )
+        resolved_scale_dtype = (
+            scale_dtype
+            if scale_dtype is not None
+            else (mx.float32 if qweight_type in _FP32_SCALE_TYPES else mx.float16)
+        )
         rows = np.ascontiguousarray(block_data).reshape(out_features, -1)
         qweight = mx.zeros((out_features, num_groups * bits), mx.uint32)
-        scales = mx.zeros((out_features, num_groups), scale_dtype)
-        biases = mx.zeros((out_features, num_groups), scale_dtype)
+        scales = mx.zeros((out_features, num_groups), resolved_scale_dtype)
+        biases = mx.zeros((out_features, num_groups), resolved_scale_dtype)
         chunk_rows = max(1, _REPACK_CHUNK_ELEMENTS // in_features)
         for start in range(0, out_features, chunk_rows):
             stop = min(start + chunk_rows, out_features)
@@ -248,8 +270,12 @@ class GGUFMLXQuantizedTensor:
             qweight[start:stop] = cls._pack_codes_le(
                 codes.reshape(stop - start, in_features), bits
             )
-            scales[start:stop] = chunk_scales.reshape(stop - start, num_groups)
-            biases[start:stop] = chunk_biases.reshape(stop - start, num_groups)
+            scales[start:stop] = chunk_scales.reshape(stop - start, num_groups).astype(
+                resolved_scale_dtype
+            )
+            biases[start:stop] = chunk_biases.reshape(stop - start, num_groups).astype(
+                resolved_scale_dtype
+            )
             if evaluate:
                 # Evaluating per chunk writes it in place and frees its temporaries.
                 mx.eval(qweight, scales, biases)
@@ -258,6 +284,7 @@ class GGUFMLXQuantizedTensor:
             scales=scales,
             biases=biases,
             qweight_type=qweight_type,
+            scale_dtype=scale_dtype,
         )
 
     @staticmethod
@@ -608,6 +635,7 @@ class GGUFMLXQuantizedTensor:
             scales=self.scales[index],
             biases=self.biases[index],
             qweight_type=self.qweight_type,
+            scale_dtype=self.scale_dtype,
         )
 
     def eval_arrays(self) -> None:

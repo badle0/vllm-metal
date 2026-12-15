@@ -28,11 +28,12 @@ def decode_quant_tensor(
     qtype: GGMLQuantizationType,
     *,
     evaluate: bool = True,
+    scale_dtype: mx.Dtype | None = None,
 ) -> GGUFQuantTensor:
     """A quantized ``(out, in)`` tensor from its raw block bytes."""
     if qtype in AFFINE_GGUF_TYPES:
         return GGUFMLXQuantizedTensor.from_raw_blocks(
-            data, shape, qtype, evaluate=evaluate
+            data, shape, qtype, evaluate=evaluate, scale_dtype=scale_dtype
         )
     return GGUFRawBlockTensor.from_raw_blocks(data, shape, qtype)
 
